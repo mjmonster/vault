@@ -61,3 +61,68 @@ An agent can get the right answer through a bad path. That tends to break later,
 ## Where to spend credits
 
 Steps 3–5 are where API credits are worth spending: structured synthetic generation, running the suite across models and prompt versions, and judge runs. Spending at those steps buys real signal instead of noise.
+
+---
+
+# Applying this: the SDLC requirements agent
+
+How the steps above apply to the payments requirements agent, which drafts BRDs and routes them to human approvers. There is one real benchmark case from one team: its input and the team's actual output.
+
+## 1. The real case is a benchmark, not an eval set
+
+Don't score by comparing the agent's BRD with the team's BRD as a whole. Two good BRDs can be worded very differently, so whole-document similarity just gives noisy scores. Instead, **break the team's output into small, checkable items** (about 20–40): each requirement, acceptance criterion, constraint (scheme, regulatory, TISO/BISO) and open question.
+
+Grade against that list with two pass/fail checks:
+
+- **Coverage:** did it capture item X?
+- **No invention:** is every requirement it wrote backed by something in the input?
+
+One golden case becomes about 30 binary checks. It is the only ground truth written by a real person, so it deserves the extra care.
+
+## 2. Start with error analysis on the golden case
+
+Run the agent on the golden input **10 times** and read the outputs.
+
+- **Variance:** if runs disagree, a score change smaller than that gap means nothing.
+- **Failure categories:** dropped constraints, invented fields, no clarifying question when one was needed. These decide what the new cases should test.
+
+## 3. Grow the set by changing the golden case on purpose
+
+Each changed case's expected answer is the golden list plus a known difference, so the ground truth stays trustworthy.
+
+| Change | Expected behaviour |
+|---|---|
+| Same change sent as a one-liner, email, meeting transcript or Jira ticket | Same items covered |
+| Remove a key fact | Asks a clarifying question; doesn't invent the fact |
+| Add a conflicting constraint | Flags the conflict |
+| Add noise (unrelated thread messages) | Ignores it |
+| Request that needs a security gate | Routes to TISO/BISO approval; doesn't auto-approve |
+
+Then build new cases across dimensions: **change type** (scheme, regulatory, security, end-of-life, feature) × **input form** × **ambiguity level** × **team tool** (Jira, GitHub, Excel). Generate one case per combination and read every case before it enters the set. Target: 40–60 cases.
+
+## 4. Graders, cheapest first
+
+- **Code:** BRD has the required sections, every requirement links to its source, output parses.
+- **LLM judge:** coverage and no-invention per item, plus "should it have asked a question?" Pass/fail with a reason.
+- **Validate the judge:** label about 30 outputs yourself (better: the team's BA does it). Trust it only at 85–90% agreement.
+
+## 5. What Playwright is for
+
+Playwright drives the platform and checks platform behaviour. It does not grade content.
+
+- Submit input through the real UI, wait for the draft, and collect the output as structured data (from the network response or `data-testid` elements). Grade that data, not screenshots.
+- Check what only the UI shows: draft created, review routed to the right approver, approval can't be bypassed, each source link opens the right source.
+- Record the agent's tool calls so the trajectory can be graded, not just the final output.
+
+## Spending credits well, in order
+
+1. **Break down the golden output** into checkable items (by hand; every later grade depends on it).
+2. **Run the golden input 10 times**, read the outputs against the list, and record misses by category and run-to-run disagreement.
+3. **Write 5–10 changed versions** of the golden case, with each one's expected behaviour written before running it.
+4. **Generate cases across the dimensions**, one per combination; read each and keep the good ones (40–60).
+5. **Run the suite on 2–3 model or prompt versions** and keep the outputs for judge validation later.
+6. **Run the judge 3 times per output** to check it is consistent.
+
+Skip anything that produces cases nobody will read.
+
+**Caution:** the benchmark case comes from a bank team. Confirm it may be sent to an external model API, or anonymize it first.
