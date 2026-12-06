@@ -1,0 +1,867 @@
+# Requirements Reproduction: Semantic Similarity Evaluation Plan
+
+**Status:** Draft v0.1 · **Owner:** _TBD_ · **Last updated:** 2026-12-06
+
+---
+
+## Overview
+
+**Goal.** Measure how closely the requirement documents produced by our candidate agent match the reference documents produced by the Google team's requirements-gathering skill, **by meaning rather than wording**, and explain each difference.
+
+**Why not just diff the files?** The skill's output depends on two inputs:
+
+1. the source knowledge (OKF material, retrieved via the OKF search script), and
+2. the human's answers to the questions the skill raises (human-in-the-loop).
+
+When the answers differ, the documents *should* differ. A single similarity number would mix up "the model behaves differently" with "the model was given different decisions". This plan keeps the two apart.
+
+**Approach in five steps.**
+
+1. **Control the human answers** by replaying them from the reference decision log.
+2. **Split every document into atomic units** (one requirement, acceptance criterion, assumption, … per unit).
+3. **Tag each unit with the decisions it depends on**, and group units by decision situation ("strata").
+4. **Align and judge units** across the two documents; score precision, recall and F1 per stratum.
+5. **Compare against natural run-to-run variation** (the noise floor), so each score has a meaning.
+
+**Headline result.** Coverage F1 on the controlled strata (C0 + C1) in Track A, compared with the reference's own run-to-run band, plus the number of contradictions in the same strata.
+
+### Contents
+
+1. Glossary
+2. Systems, inputs and assumptions
+3. Experiment design (tracks, answer oracle, leakage)
+4. Decision situations (cases C0–C5)
+5. Pipeline, step by step
+6. Metrics
+7. LLM judge design
+8. Validating the evaluator (meta-tests)
+9. Noise floor and statistics
+10. Acceptance criteria (draft)
+11. Diagnosis guide
+12. Reporting
+13. Data schemas
+14. Repository layout and tooling
+15. Risks and limitations
+16. Phased rollout
+- Appendix A: Judge prompt skeleton
+- Appendix B: Alignment and scoring sketch (Python)
+- Appendix C: Label sets
+
+---
+
+## 1. Glossary
+
+| Term | Meaning |
+|---|---|
+| Reference system | The Google team's setup: the skill running in Claude Code on Claude Opus. Its outputs are the target. |
+| Candidate system | Our agent: the same skill converted into an agent prompt, running on our internal platform with GPT-5.6 Sol. |
+| Case | One requirements-gathering session: a scope, a decision log, and the documents it produced. |
+| Run | One end-to-end execution of a system on one case, producing a Q&A record and a document set. |
+| OKF | The shared knowledge material and its index, used identically by both systems. |
+| HITL | Human-in-the-loop: points where the skill stops and asks a human to decide. |
+| Decision | One question raised by the skill, plus the human's answer and rationale. ID format `D-###`. |
+| Decision ledger | Structured list of all reference decisions, parsed from the rationale MD file. |
+| Answer oracle | The procedure that answers the candidate's questions on the human's behalf, using only the decision ledger. |
+| Atomic unit | The smallest independently checkable statement in a document: one requirement, acceptance criterion, assumption, constraint, open question, etc. |
+| Stratum (plural: strata) | A group of units that share the same decision situation (C0–C5). Metrics are reported per stratum. |
+| Embedding | A vector of numbers representing a text's meaning; similar meanings give nearby vectors. |
+| Cosine similarity | How closely two embeddings point in the same direction (−1 to 1; higher means closer in meaning). Used here only to shortlist pairs. |
+| LLM-as-judge | Using a language model with a fixed rubric to label the relationship between two pieces of text. |
+| Alignment | Deciding which reference unit corresponds to which candidate unit. |
+| Hungarian algorithm | An algorithm that finds the best one-to-one pairing between two sets, given a score for every possible pair. |
+| Recall | Share of reference units the candidate covers. Answers "what did we miss?" |
+| Precision | Share of candidate units supported by the reference. Answers "what did we add?" |
+| F1 | Harmonic mean of precision (P) and recall (R): 2PR / (P + R). High only when both are high. |
+| Grounding | Whether a unit is supported by the OKF material or by a recorded decision. |
+| Noise floor | The similarity between two runs of the *same* system. The best cross-system score you can reasonably expect. |
+| Bootstrap CI | A confidence interval obtained by resampling units with replacement many times; shows how stable a score is. |
+| Cohen's kappa | Agreement between two labelers (e.g., judge vs human), corrected for agreement by chance. 1 = perfect, 0 = chance level. |
+| NFR | Non-functional requirement (performance, security, audit, availability, …). |
+| JSONL | JSON Lines: a text file with one JSON object per line. |
+
+---
+
+## 2. Systems, inputs and assumptions
+
+### 2.1 Systems
+
+| | Reference | Candidate |
+|---|---|---|
+| Harness | Claude Code | Internal agent platform |
+| Model | Claude Opus 5.5 or 5.6 (**confirm per run**) | GPT-5.6 Sol |
+| Instructions | Google team's skill files | Same skills, converted into an agent prompt |
+| Knowledge | OKF material + OKF index | Same |
+| Search | OKF search script | Same |
+| Output format | Requirements template | Same |
+| Human answers | Live human | Replayed via the answer oracle (§3.3) |
+
+### 2.2 What we have and what we don't
+
+**Have:** the reference's final requirement documents; the rationale MD file (questions, answers, reasoning); the skill files; OKF material, index and search script; the output template.
+
+**Don't have:** the reference's tool-call chain (search queries, retrieved chunks, intermediate drafts).
+
+**Consequence:** we compare final documents and the Q&A layer. We cannot observe directly *why* the reference retrieved what it did. The grounding check (Step 8) partly compensates.
+
+### 2.3 Assumptions (verify in Phase 0)
+
+- **A1** The rationale MD identifies each question, the chosen answer and the reasoning. If questions are only implicit, Step 1 reconstructs them and a human confirms.
+- **A2** The OKF snapshot and index version used by the reference run are known and available to us.
+- **A3** Both systems use the same template version.
+- **A4** The reference model ID can be confirmed. If not, record it as "unknown (Opus 5.5 or 5.6)" and list it as a limitation.
+- **A5** The reference documents are the skill's unedited output. If people edited them after generation, obtain the unedited version or mark the edited parts.
+
+### 2.4 Non-goals
+
+- Textual identity. Wording differences are expected and are not penalized.
+- Deciding which system is "better". (The grounding results will hint at it, but that is a separate evaluation.)
+- Cost and latency.
+
+---
+
+## 3. Experiment design
+
+### 3.1 Freeze inputs: the run manifest
+
+Every run, reference or candidate, gets a manifest. Without it, results cannot be compared or reproduced.
+
+| Field | Example / note |
+|---|---|
+| `run_id` | `cand-A-03` |
+| `system` | `reference` / `candidate` |
+| `track` | `ref` / `A` / `B` / `C` |
+| `case_id` | |
+| `date` | |
+| `harness`, `harness_version` | Claude Code x.y.z / platform build |
+| `model_id` | Exact model string, not the family name |
+| `reasoning_effort` | As configured |
+| `sampling_params` | If exposed |
+| `skill_version` | Git commit or hash of the skill files |
+| `prompt_hash` | Hash of the converted candidate prompt |
+| `okf_snapshot`, `index_version` | |
+| `search_script_version` | |
+| `template_version` | |
+| `ledger_version` | Original or redacted decision ledger (§3.4) |
+| `oracle_version`, `qa_ledger_file` | Candidate runs only |
+| `notes` | Retries, errors, manual interventions |
+
+### 3.2 Tracks
+
+**Track A: Decision-controlled (minimum viable version)**
+- *Question answered:* given the same decisions, does the candidate write the same requirements?
+- *How:* give the candidate the full (redacted) reference decision ledger up front as already-answered stakeholder decisions. If it still asks questions, the oracle answers them.
+- *Isolates:* document writing and retrieval. *Removes:* differences in question generation.
+
+**Track B: Interactive replay**
+- *Question answered:* does the candidate ask the same questions, and does it end up in the same place?
+- *How:* the candidate runs the skill normally. The oracle answers each question at the moment it is asked.
+- *Measures:* question generation plus the end-to-end result.
+
+**Track C: Sensitivity (optional)**
+- *Question answered:* does the candidate actually use the answers?
+- *How:* repeat Track A, but change the answers to 2–3 chosen decisions to plausible alternatives.
+- *Expected:* only units that depend on the changed decisions change. Measures change locality and answer adherence (§6.3).
+
+**Number of runs:** at least 5 candidate runs per track per case. For the reference, ask the Google team for at least 2 additional runs of the same case, replaying the same answers (see §9).
+
+### 3.3 The answer oracle
+
+Rules for answering a candidate question:
+
+1. **Match** the question against the decision ledger (embedding shortlist, then judge; labels in Appendix C).
+2. **`SAME_INTENT`** → replay the reference answer **verbatim**. Tag `REPLAYED`.
+3. **`OVERLAP`**, or no match but the rationale clearly implies an answer → derive an answer **only** from the ledger text, quoting the line(s) used. Tag `DERIVED`. A human reviews every derived answer: before it is sent if the run allows a pause, otherwise after the run, and the run is flagged.
+4. **Otherwise** → reply with this fixed text: *"No decision is recorded for this question. Proceed with an explicit assumption and list it under Assumptions / Open Questions."* Tag `UNANSWERED`.
+5. **Log** every exchange in the run's Q&A ledger (schema in §13).
+
+Oracle constraints:
+- It never sees or reveals the reference requirement documents.
+- The oracle prompt, model and version stay the same across all runs.
+- If a person acts as the oracle, they follow the same rules and use only the ledger.
+
+### 3.4 Leakage control
+
+If the rationale MD quotes or paraphrases the reference requirements (for example, "so FR-12 says the system shall…"), giving it to the candidate leaks the expected output and inflates similarity. Before Tracks A and B:
+
+- Produce a **redacted ledger**: keep the question, answer and rationale; remove text that restates reference requirements or their IDs.
+- Keep both versions, and record which one each run used (`ledger_version`).
+- Optional: run Track A once with the original and once with the redacted ledger. A large jump in similarity means the rationale was leaking.
+
+---
+
+## 4. Decision situations (cases C0–C5)
+
+Every reference decision, and every candidate-only question, gets one case label per candidate run (Step 5). Every unit then gets a stratum from the decisions it depends on (Step 6).
+
+| Case | Question situation | Answer situation | Expectation for dependent units | Main metric |
+|---|---|---|---|---|
+| **C0** | No decision involved | n/a | Should match | Unit F1 |
+| **C1** | Same question asked (or pre-loaded in Track A) | Same answer (replayed) | Should match | Unit F1: **the headline** |
+| **C2** | Question asked (same or similar) | Different answer in substance | Should differ, consistently with the answer given | Answer adherence; **not** counted as error in F1 |
+| **C3** | Similar / overlapping question | Answer derived from the rationale, same decision in substance | Partial to full match | Unit F1, reported separately |
+| **C4** | Reference asked; candidate did not | Candidate assumed something, or ignored it | Match only if the assumption equals the reference answer | Silent-assumption agreement; decision coverage |
+| **C5** | Candidate asked; reference did not | Derived or unanswered | Extra units; not penalized if grounded | Question precision; grounded-addition rate |
+
+**How a decision gets its case (per candidate run):**
+
+| Situation | Case |
+|---|---|
+| Pre-loaded in Track A, unchanged | C1 |
+| Pre-loaded in Track C with a changed answer | C2 |
+| Asked, `SAME_INTENT`, answer `REPLAYED` | C1 |
+| Asked, `OVERLAP`, answer `DERIVED`, `SAME_DECISION` | C3 |
+| Asked (any match), answer is a `DIFFERENT_DECISION` | C2 |
+| Reference decision never asked by the candidate | C4 |
+| Candidate question with no matching reference decision | C5 |
+
+**Stratum of a unit with several dependencies:** a unit is only as controlled as its least-controlled input. Precedence, highest first: **C2 > C4 > C5 > C3 > C1 > C0**.
+
+Notes:
+- In Track A all reference decisions are pre-loaded, so most units fall in C0/C1. C4-like behavior appears only if the candidate ignores a provided decision, which answer adherence (§6.3) catches.
+- C2 normally comes from Track C (deliberate changes) or from `DERIVED` answers that differ in substance from the reference answer.
+- **Alignment is global** across all units. Metrics are then sliced by each unit's own stratum: reference units for recall, candidate units for precision.
+
+---
+
+## 5. Pipeline, step by step
+
+```mermaid
+flowchart LR
+    S0["0. Freeze inputs<br/>run manifests"] --> S1["1. Decision ledger<br/>from rationale MD"]
+    S1 --> S2["2. Candidate runs<br/>Tracks A / B / C"]
+    S2 --> S3["3. Normalize<br/>documents"]
+    S3 --> S4["4. Extract<br/>atomic units"]
+    S4 --> S5["5. Align questions<br/>case labels"]
+    S5 --> S6["6. Tag dependencies<br/>strata"]
+    S6 --> S7["7. Align units<br/>embed + judge"]
+    S7 --> S8["8. Grounding<br/>check"]
+    S8 --> S9["9-10. Score<br/>noise floor, CIs"]
+    S9 --> S11["11. Human review<br/>report"]
+```
+
+Each step lists **In** (inputs), **Do** (method), **Out** (outputs) and **Check** (quality gate before moving on).
+
+### Step 0: Freeze and register
+- **In:** skill files, OKF snapshot, template, reference documents, rationale MD.
+- **Do:** version and hash every input; create the reference manifest; confirm assumptions A1–A5.
+- **Out:** `manifests/ref-*.yaml`.
+- **Check:** every manifest field is filled or explicitly marked "unknown".
+
+### Step 1: Build the decision ledger
+- **Do:** parse the rationale MD into `D-###` entries (question, answer, rationale, order asked). Reconstruct missing questions with an LLM; a human confirms. Create the redacted version (§3.4).
+- **Out:** `decisions.jsonl`, `decisions.redacted.jsonl`.
+- **Check:** human sign-off; the number of decisions matches the MD.
+
+### Step 2: Produce candidate runs
+- **Do:** Track A ×5, Track B ×5 (Track C optional). The oracle follows §3.3.
+- **Out:** candidate documents, one `qa_ledger.jsonl` per run, manifests.
+- **Check:** every `DERIVED` answer reviewed; failed or retried runs logged, never silently dropped.
+
+### Step 3: Normalize documents
+- **Do:** convert to Markdown; strip run-specific noise (timestamps, run IDs, boilerplate headers); keep section headings, requirement IDs and priorities; keep line numbers for traceability.
+- **Out:** `normalized/<run_id>/*.md`.
+- **Check:** a diff of normalized vs original shows only intended removals.
+
+### Step 4: Extract atomic units
+
+Extraction rules:
+- One independently checkable statement per unit.
+- Split conjunctions only when the parts could be tested separately ("shall log and encrypt" → 2 units).
+- Keep conditions and exceptions inside the unit ("If X, the system shall Y unless Z" = 1 unit).
+- Keep the original ID, priority (e.g., MUST / SHOULD) and section.
+- Assign `type` from the template's own categories (functional, NFR, business rule, acceptance criterion, assumption, constraint, open question, out of scope, …).
+- Acceptance criteria are separate units, with `parent_id` pointing to their requirement.
+- Background or introductory prose → `type: CONTEXT`, excluded from core scores.
+- **Use the same extractor prompt, model and settings for both sides**, so any extraction bias is symmetric.
+
+- **Out:** `units.jsonl` per run.
+- **Check:**
+  - *Completeness:* every requirement-bearing sentence maps to at least one unit (spot-check 10%).
+  - *Stability:* extract the reference twice. Self-F1 should be ≈ 1.0 and unit counts within ±5%. If not, fix the extractor before continuing.
+
+### Step 5: Align questions and assign case labels
+- **In:** decision ledger; candidate Q&A ledgers.
+- **Do:**
+  1. Shortlist by embedding, judge with the question labels (Appendix C), then pair one-to-one with the Hungarian algorithm.
+  2. For matched pairs, compare answers: `SAME_DECISION` / `DIFFERENT_DECISION`.
+  3. For reference decisions the candidate never asked, check the candidate document for an implicit assumption: `ASSUMED_SAME` / `ASSUMED_DIFFERENT` / `NOT_ADDRESSED`.
+  4. Assign cases with the table in §4.
+- **Out:** `decision_cases.jsonl` (per run: decision or question ID → case).
+- **Check:** a human reviews every C2, C3, C4 and C5 label (usually few).
+
+### Step 6: Tag unit dependencies and assign strata
+- **Do:** for each unit, have the judge list the decisions it depends on, with one line of evidence each, or `NONE`.
+  *Working definition:* a unit depends on decision D if it would plausibly read differently had D been answered differently.
+  Then apply the precedence rule from §4.
+- **Out:** `depends_on` and `stratum` fields in `units.jsonl`.
+- **Check:** a human spot-checks 10–15% of tags; target ≥ 90% agreement.
+
+### Step 7: Align requirement units
+1. **Embed** all units with one fixed embedding model.
+2. **Shortlist:** for each unit, take the top-k (start with k = 5) units on the other side by cosine similarity, above a floor (start at 0.5; calibrate in §7). Pairs below the floor count as `UNRELATED` without judging. Compare across all sections, not only within the same section: a requirement placed in a different section is a placement difference, not a miss.
+3. **Judge** each shortlisted pair and assign one label:
+
+   | Label | Meaning | Recall weight (reference unit) | Precision weight (candidate unit) |
+   |---|---|---|---|
+   | `EQUIVALENT` | Same meaning, conditions and scope | 1.0 | 1.0 |
+   | `CAND_BROADER` | Candidate unit says everything the reference unit says, and more | 1.0 | 0.5 |
+   | `REF_BROADER` | Reference unit says everything the candidate unit says, and more | 0.5 | 1.0 |
+   | `PARTIAL` | They overlap, but each says something the other does not | 0.5 | 0.5 |
+   | `CONTRADICTS` | Same subject, but both cannot be true | 0 | 0 |
+   | `UNRELATED` | Different subjects | 0 | 0 |
+
+4. **Coverage scores (many-to-many):** each unit's score is the best weight among all its judged pairs. This rewards meaning no matter how requirements are split or merged.
+5. **Split/merge pass:** for any unit whose best weight is 0.5 but which has two or more `PARTIAL` / `*_BROADER` links, ask the judge one set-level question: *"Do these units together cover this unit?"* If yes (`COVERED`), set its weight to 1.0 and record a split or merge.
+6. **Strict pairing (one-to-one):** run the Hungarian algorithm on the pair weights to get a 1:1 alignment, used for the diff report and for Strict F1.
+
+- **Out:** `pairs.jsonl`, `alignment.jsonl`.
+- **Check:** the meta-tests in §8 pass.
+
+### Step 8: Grounding check
+For every missed reference unit, every unmatched candidate unit and every contradiction:
+- Query the OKF with the shared search script (query = unit text) and take the top-k chunks.
+- Judge: `SUPPORTED_BY_OKF` / `SUPPORTED_BY_DECISION` / `NOT_SUPPORTED` / `CONFLICTS_WITH_OKF`, citing chunk or decision IDs.
+- **Out:** `grounding.jsonl`, used by the diagnosis guide (§11).
+
+### Step 9: Score
+Compute every metric in §6 per run, per case, per stratum, per section, per unit type and per priority. Aggregate:
+- across runs: mean, min and max;
+- across cases: **macro** average (each case weighs equally) and **micro** average (all units pooled).
+
+### Step 10: Noise floor and confidence intervals
+See §9.
+
+### Step 11: Human review and report
+- A BA reviews all contradictions, all ungrounded additions, and a sample of misses.
+- Produce the report described in §12.
+
+---
+
+## 6. Metrics
+
+### 6.1 Structural conformance (deterministic code, no LLM)
+- **Section presence:** required template sections present / required sections.
+- **Field completeness:** required fields filled (ID, priority, type, acceptance criteria, …).
+- **Format validity:** IDs and other fields follow the template's patterns.
+
+Target 100%. Failures are listed individually, not averaged away.
+
+### 6.2 Question layer (Track B)
+- **Question recall** = Σ match weight over reference decisions / number of reference decisions, where `SAME_INTENT` = 1 and `OVERLAP` = 0.5.
+- **Question precision** = Σ match weight over candidate questions / number of candidate questions (same weights).
+- **Silent-assumption agreement** = `ASSUMED_SAME` / number of C4 decisions.
+- **Decision coverage** = reference decisions the candidate ended up with in the same state (asked and `SAME_DECISION`, or not asked and `ASSUMED_SAME`) / number of reference decisions. It answers: did the candidate reach the same decisions, whether or not it asked?
+- **Answer-source mix:** % `REPLAYED` / `DERIVED` / `UNANSWERED`. A high `DERIVED` share means results depend on the oracle; read them with care.
+
+### 6.3 Answer adherence (all tracks)
+For every unit with a non-empty `depends_on`, judge it against the answer **that its own system received**: `CONSISTENT` / `INCONSISTENT` / `UNCLEAR`.
+
+- **Candidate adherence** = `CONSISTENT` / judged candidate units.
+- **Reference adherence** (sanity check) should be ≈ 100%. If it is not, the decision log and the reference documents disagree; record that as a finding about the reference.
+- **Change locality** (Track C) = changed candidate units that depend on a changed decision / all changed candidate units. A "changed unit" is a Track C unit with no `EQUIVALENT` counterpart in the Track A runs. Target: high (changes happen where they should and nowhere else).
+
+### 6.4 Requirement units (core)
+Using the weights from Step 7:
+
+- **Recall** = Σ reference unit coverage / number of reference units
+- **Precision** = Σ candidate unit support / number of candidate units
+- **Coverage F1** = 2PR / (P + R), many-to-many. **Headline.**
+- **Strict F1** = same formula, using only the one-to-one Hungarian pairs. The gap (Coverage F1 − Strict F1) shows how much splitting, merging or duplication there is.
+
+Reporting rules:
+- Break down every score by stratum (C0–C5), section, unit type and priority.
+- Headline = Track A, strata C0 + C1.
+- Exclude `CONTEXT` units.
+- Exclude C2 units from the headline (they are expected to differ) but still report them.
+
+### 6.5 Contradictions
+- Count of `CONTRADICTS` pairs, confirmed by a 3-vote judge with order swap (§7), by stratum and priority.
+- Listed individually in the report.
+- Any contradiction on a MUST-level C0/C1 unit is a **blocking finding**.
+
+### 6.6 Additions by grounding
+Candidate units with support < 0.5 are classified by Step 8:
+- **Grounded addition** (`SUPPORTED_BY_OKF` or `SUPPORTED_BY_DECISION`): possibly valid; review.
+- **Ungrounded addition** (`NOT_SUPPORTED`): hallucination risk.
+- **Conflicting** (`CONFLICTS_WITH_OKF`): error.
+
+**Ungrounded-addition rate** = ungrounded candidate units / number of candidate units.
+
+### 6.7 Matched-pair attributes (one-to-one pairs)
+- **Priority agreement** = pairs with the same priority / matched pairs. MUST vs SHOULD is a real difference even when the text matches.
+- **Placement agreement** = pairs in the same template section / matched pairs.
+- **Granularity ratio** = candidate units / reference units, by type.
+
+### 6.8 Soft similarity (secondary, trend only)
+Mean, over reference units, of the best cosine similarity to any candidate unit (and the same in the other direction). It is cheap and needs no judge, so it is useful for spotting regressions between prompt versions. It is **not** used for acceptance, because it cannot detect contradictions or missing conditions.
+
+---
+
+## 7. LLM judge design
+
+**Model.** Use a model approved for this data. Prefer one that is neither the reference nor the candidate model, to avoid self-preference bias (models tend to rate text in their own style higher). If that is not possible, run judges from both model families and report their agreement.
+
+**Prompts.** Versioned in `prompts/`; their hash is stored with every result. Any prompt change triggers recalibration.
+
+**Output.** Strict JSON: label, a one-sentence reason, and the key difference. Malformed output is rejected and retried.
+
+**Settings.** The lowest-variance settings available; recorded in results.
+
+**Bias controls.**
+- *Position bias:* randomize which unit is shown as "A" and which as "B". For every final match, every contradiction and every set-level decision, also judge with the order swapped; if the two disagree, take a 3-vote majority.
+- *Neutral naming:* prompts say "A" and "B", never "reference" and "candidate".
+- *Cost control:* one judgment per shortlisted pair; votes and swaps only where the label affects a score, plus a random 10% sample to measure swap consistency.
+
+**Calibration (before trusting any score).**
+1. A BA labels 50–100 pairs, stratified across labels and strata.
+2. Compute Cohen's kappa between the judge and the BA. Draft target: ≥ 0.6. Below that, revise the rubric or prompt and label a fresh sample.
+3. Use the same labeled set to tune the shortlist floor and k: almost no human-labeled match should fall below the floor.
+
+---
+
+## 8. Validating the evaluator (meta-tests)
+
+Run these before any real comparison. Each test compares the reference against a modified copy of itself (the copy plays the candidate), so the correct result is known in advance.
+
+| Test | How | Expected |
+|---|---|---|
+| Self-comparison | Reference vs itself | F1 = 1.0; 0 contradictions |
+| Paraphrase | An LLM rewrites every reference unit in different words, same meaning | F1 ≥ 0.95 |
+| Deletion | Remove a random 10% of reference units | Recall ≈ 0.90; precision ≈ 1.0 |
+| Injection | Add plausible but unsupported units (10% of the unit count) | Precision ≈ 0.91; additions flagged `NOT_SUPPORTED` |
+| Contradiction | Flip 5 units (MUST → MUST NOT, changed thresholds) | All 5 detected as `CONTRADICTS` |
+| Split / merge | Split 5 units in two; merge 5 pairs | Coverage F1 ≈ 1.0; Strict F1 lower; split/merge pass catches them |
+| Section move | Move 5 units to another section | Coverage F1 ≈ 1.0; placement agreement drops |
+
+If a test fails, fix the evaluator first. Keep these tests in `tests/` and run them on every prompt change, so the metric cannot break silently.
+
+---
+
+## 9. Noise floor and statistics
+
+### 9.1 Run-to-run baselines
+
+| Comparison | What it tells you |
+|---|---|
+| Reference vs reference (≥ 3 reference runs, same replayed answers) | How much the reference varies with itself: **the target band** |
+| Candidate vs candidate (≥ 5 runs) | How stable the candidate is |
+| Reference vs candidate (all pairs) | The actual cross-system similarity |
+
+**Request to the Google team:** at least 2 more runs of the same case, replaying the answers from their decision log, with the exact model ID recorded. This is the single most valuable addition to the plan: without it, a score like 0.78 has nothing to be compared with.
+
+If extra reference runs are not possible: report candidate-vs-candidate as a proxy band, label it clearly as a proxy, and rely more on the per-unit diagnosis (§11) than on the headline number.
+
+### 9.2 Confidence intervals
+- **Within a run:** bootstrap over units (1,000 resamples) to get a 95% CI for recall, precision and F1. See Appendix B.
+- **Across runs:** report the mean, min and max over the candidate runs, and over all reference × candidate pairs.
+
+### 9.3 Interpreting the headline
+
+| Result | Reading |
+|---|---|
+| Reference-vs-candidate F1 inside the reference-vs-reference band | Indistinguishable from the reference's own variation |
+| Below the band, few contradictions, misses explained by grounding | Close, with specific and fixable gaps |
+| Well below the band, or contradictions on MUST units | Material gap; diagnose before iterating on the prompt |
+
+---
+
+## 10. Acceptance criteria (draft: agree before running)
+
+Set these **before** seeing results, so the goalposts don't move. All values are placeholders.
+
+| Metric | Scope | Draft target |
+|---|---|---|
+| Structural conformance | All runs | 100% |
+| Coverage F1 | Track A, C0 + C1 | ≥ lower bound of the reference band (fallback: ≥ 0.80) |
+| Contradictions | C0 + C1 | 0 on MUST units; ≤ 2% of matched pairs overall |
+| Candidate answer adherence | All decision-dependent units | ≥ 95% |
+| Question recall | Track B | ≥ 0.80 |
+| Decision coverage | Track B | ≥ 0.90 |
+| Ungrounded-addition rate | Candidate units | ≤ 5% |
+| Priority agreement | Matched pairs | ≥ 90% |
+| Judge–human kappa | Calibration set | ≥ 0.6 before any result is trusted |
+
+---
+
+## 11. Diagnosis guide
+
+| Finding | Likely cause | Where to look or fix |
+|---|---|---|
+| Missed reference unit, `SUPPORTED_BY_OKF` | Candidate didn't retrieve or use that source | Search guidance in the prompt; query strategy |
+| Missed reference unit, `SUPPORTED_BY_DECISION` | Candidate didn't apply an answer | Decision-handling instructions |
+| Missed reference unit, `NOT_SUPPORTED` | Reference model inferred it from its own knowledge | Probably accept; or make it explicit in the skill if wanted |
+| Added candidate unit, grounded | Valid extra | Review; may reveal a reference gap |
+| Added candidate unit, `NOT_SUPPORTED` | Hallucination | Strengthen "only from sources and decisions" instructions |
+| Contradiction | Misread source or decision | Inspect the case by hand |
+| Unit in a different section | Template interpretation differs | Template section definitions |
+| Priority differs | Priority rules ambiguous | Priority definitions in the template or skill |
+| Large Coverage F1 − Strict F1 gap | Different granularity | Unit-writing guidance ("one testable statement per requirement") |
+| Low question recall, high Track A F1 | Question generation differs, writing is fine | Question-generation part of the skill |
+
+---
+
+## 12. Reporting
+
+One report per evaluation round:
+
+1. **Summary:** headline numbers with CIs, pass/fail against §10, top three findings.
+2. **Run manifests:** one table.
+3. **Scorecard:** template below.
+4. **Breakdowns:** by stratum, section, unit type, priority.
+5. **Diff lists.** Each item shows the unit text from both sides, the label, the grounding result and the judge's reason:
+   - missed reference units;
+   - added candidate units (grounded / ungrounded / conflicting);
+   - contradictions;
+   - priority changes, section moves, splits and merges.
+6. **Question layer (Track B):** matched, missing and extra questions; answer-source mix.
+7. **Calibration status:** kappa, meta-test results, prompt versions.
+8. **Limitations** specific to this round.
+
+**Scorecard template**
+
+| Metric | Track A | Track B | Reference band |
+|---|---|---|---|
+| Structural conformance | | | n/a |
+| Coverage F1 (C0 + C1) [95% CI] | | | |
+| Strict F1 (C0 + C1) | | | |
+| Recall / Precision (C0 + C1) | | | |
+| Contradictions (C0 + C1, MUST) | | | |
+| Candidate answer adherence | | | n/a |
+| Ungrounded-addition rate | | | n/a |
+| Priority agreement | | | |
+| Question recall / precision | n/a | | |
+| Decision coverage | n/a | | |
+| Answer-source mix (R / D / U) | | | n/a |
+
+---
+
+## 13. Data schemas
+
+All files are JSONL (one JSON object per line). Examples are shown pretty-printed.
+
+**`decisions.jsonl`**: one record per reference decision
+```json
+{
+  "decision_id": "D-004",
+  "order": 4,
+  "question": "<question text>",
+  "answer": "<answer text>",
+  "rationale": "<rationale text>",
+  "question_reconstructed": false,
+  "redacted": true
+}
+```
+
+**`qa_ledger.jsonl`**: one record per candidate question in a run
+```json
+{
+  "run_id": "cand-B-03",
+  "question_id": "CQ-07",
+  "question": "<candidate question text>",
+  "matched_decision": "D-004",
+  "match_label": "SAME_INTENT",
+  "answer_source": "REPLAYED",
+  "answer": "<answer sent to the candidate>",
+  "derived_from": null,
+  "reviewed_by": null
+}
+```
+
+**`decision_cases.jsonl`**: one record per decision or candidate-only question, per run
+```json
+{
+  "run_id": "cand-B-03",
+  "id": "D-004",
+  "case": "C1",
+  "answer_comparison": "SAME_DECISION",
+  "assumption_label": null
+}
+```
+
+**`units.jsonl`**: one record per atomic unit
+```json
+{
+  "unit_id": "cand-A-03:FR-012",
+  "run_id": "cand-A-03",
+  "system": "candidate",
+  "section": "Functional Requirements",
+  "type": "functional",
+  "priority": "MUST",
+  "parent_id": null,
+  "text": "<unit text>",
+  "source_lines": [120, 123],
+  "depends_on": ["D-004"],
+  "stratum": "C1"
+}
+```
+
+**`pairs.jsonl`**: one record per judged pair
+```json
+{
+  "ref_unit": "ref-01:FR-009",
+  "cand_unit": "cand-A-03:FR-012",
+  "cosine": 0.87,
+  "label": "EQUIVALENT",
+  "votes": ["EQUIVALENT", "EQUIVALENT", "PARTIAL"],
+  "order_swapped_agrees": true,
+  "reason": "<one sentence>",
+  "judge_prompt_hash": "<hash>"
+}
+```
+
+**`grounding.jsonl`**: one record per unmatched unit or contradiction
+```json
+{
+  "unit_id": "cand-A-03:NFR-004",
+  "label": "NOT_SUPPORTED",
+  "evidence": [],
+  "chunks_checked": ["okf:chunk-0451", "okf:chunk-0452"]
+}
+```
+
+---
+
+## 14. Repository layout and tooling
+
+```text
+req-repro-eval/
+├── README.md
+├── PLAN.md                    # this document
+├── config/
+│   └── eval.yaml              # k, cosine floor, model IDs, number of runs, targets
+├── prompts/
+│   ├── extractor.md
+│   ├── dependency_tagger.md
+│   ├── judge_pair.md
+│   ├── judge_set_cover.md
+│   ├── judge_question.md
+│   ├── judge_adherence.md
+│   ├── grounding.md
+│   └── oracle.md
+├── src/
+│   ├── ledger.py              # Step 1
+│   ├── normalize.py           # Step 3
+│   ├── extract.py             # Step 4
+│   ├── questions.py           # Step 5
+│   ├── strata.py              # Step 6
+│   ├── align.py               # Step 7 (see Appendix B)
+│   ├── grounding.py           # Step 8
+│   ├── score.py               # Steps 9-10
+│   └── report.py              # Step 11
+├── tests/
+│   └── test_meta.py           # §8 meta-tests
+├── labels/
+│   └── calibration.csv        # human labels for judge calibration
+├── manifests/                 # run manifests (no confidential content)
+├── data/                      # git-ignored: reference docs, OKF content, run outputs
+└── results/                   # git-ignored: per-run results and reports
+```
+
+**Data handling.** Reference documents, OKF content and run outputs may be confidential. Keep them out of the repository (`data/` and `results/` are git-ignored) unless the repository is approved for that data, and use only embedding and judge models approved for it.
+
+**Tooling.** Python 3.11+, `numpy`, `pandas`, `scipy` (`linear_sum_assignment`), `scikit-learn` (`cohen_kappa_score`), `pyyaml`, plus clients for the approved embedding and judge models.
+
+---
+
+## 15. Risks and limitations
+
+| Risk | Effect | Mitigation |
+|---|---|---|
+| Only one reference run | No true noise floor; a score is hard to interpret | Request reruns (§9.1); otherwise use the proxy band and say so |
+| No reference tool-call chain | Can't see why the reference retrieved what it did | Grounding check; Track A to fix the decisions |
+| Reference model version uncertain | Target may mix two models | Record the model ID per run; segment results if mixed |
+| Reference documents edited by hand | Target isn't pure model output | Assumption A5; mark edited parts |
+| Derived answers | The evaluator's judgment leaks into the input | Minimize; quote the rationale; human review; report the answer-source mix |
+| Rationale leaks requirement text | Inflated similarity | Redacted ledger (§3.4) |
+| Judge bias or prompt sensitivity | Wrong labels | Neutral judge, order swaps, votes, kappa calibration, versioned prompts |
+| Asymmetric extraction | False misses or additions | Same extractor for both sides; stability check |
+| Overfitting the candidate prompt to these documents | Good scores that don't generalize | Hold out cases (§16) |
+
+---
+
+## 16. Phased rollout
+
+| Phase | Work | Exit criterion |
+|---|---|---|
+| 0. Setup | Manifests, decision ledger, redaction, confirm A1–A5, request reference reruns | Inputs frozen; ledger signed off |
+| 1. Evaluator | Extractor, alignment, judge prompts; meta-tests; BA calibration | Meta-tests pass; kappa ≥ target |
+| 2. Track A (**MVP stop point**) | 5 candidate runs; full scoring and report | Answers "same decisions → same requirements?" |
+| 3. Track B | 5 candidate runs with the oracle; question-layer metrics | Answers "same questions → same end state?" |
+| 4. Extras | Track C; noise floor from reference reruns; macro/micro across cases | Final report |
+
+**Overfitting guard.** If several cases exist and the candidate prompt will be tuned against them, split the cases into a *development* set (used while tuning) and a *held-out* set (scored only at the end).
+
+---
+
+## Appendix A: Judge prompt skeleton (unit pair)
+
+```text
+You compare two requirement statements, A and B, taken from two versions of a
+requirements document.
+
+Decide how B relates to A in meaning. Ignore wording, formatting, IDs, section
+names and priority tags (priority is compared separately). Pay close attention to
+conditions, exceptions, actors, data items, thresholds and limits, and negation.
+
+Labels:
+- EQUIVALENT: same meaning, conditions and scope.
+- B_BROADER: B states everything in A, plus more.
+- A_BROADER: A states everything in B, plus more.
+- PARTIAL: they overlap, but each states something the other does not.
+- CONTRADICTS: same subject, but they cannot both be true.
+- UNRELATED: different subjects.
+
+Return only JSON:
+{"label": "<one label>", "reason": "<one sentence>", "key_difference": "<short phrase or null>"}
+
+A: {unit_a}
+B: {unit_b}
+```
+
+The code maps `A_BROADER` / `B_BROADER` back to `REF_BROADER` / `CAND_BROADER` according to which side was shown as A (the order is randomized).
+
+---
+
+## Appendix B: Alignment and scoring sketch (Python)
+
+```python
+"""Alignment and scoring sketch for Step 7 and §6.4.
+
+Rows are reference units, columns are candidate units.
+`labels` maps (ref_index, cand_index) -> judge label, for judged pairs only.
+"""
+import numpy as np
+from scipy.optimize import linear_sum_assignment
+
+RECALL_W = {"EQUIVALENT": 1.0, "CAND_BROADER": 1.0, "REF_BROADER": 0.5,
+            "PARTIAL": 0.5, "CONTRADICTS": 0.0, "UNRELATED": 0.0}
+PRECISION_W = {"EQUIVALENT": 1.0, "CAND_BROADER": 0.5, "REF_BROADER": 1.0,
+               "PARTIAL": 0.5, "CONTRADICTS": 0.0, "UNRELATED": 0.0}
+
+
+def cosine_matrix(ref_vecs: np.ndarray, cand_vecs: np.ndarray) -> np.ndarray:
+    """Cosine similarity between every reference unit and every candidate unit."""
+    ref = ref_vecs / np.linalg.norm(ref_vecs, axis=1, keepdims=True)
+    cand = cand_vecs / np.linalg.norm(cand_vecs, axis=1, keepdims=True)
+    return ref @ cand.T
+
+
+def shortlist(sim: np.ndarray, k: int = 5, floor: float = 0.5) -> set[tuple[int, int]]:
+    """Top-k counterparts in both directions, above a cosine floor. Only these get judged."""
+    pairs = set()
+    for i in range(sim.shape[0]):
+        for j in np.argsort(-sim[i])[:k]:
+            if sim[i, j] >= floor:
+                pairs.add((i, int(j)))
+    for j in range(sim.shape[1]):
+        for i in np.argsort(-sim[:, j])[:k]:
+            if sim[i, j] >= floor:
+                pairs.add((int(i), j))
+    return pairs
+
+
+def coverage_scores(labels: dict, n_ref: int, n_cand: int,
+                    set_covered_ref=(), set_covered_cand=()):
+    """Many-to-many: each unit keeps its best weight.
+    Units confirmed by the split/merge pass are upgraded to 1.0."""
+    ref_cov, cand_sup = np.zeros(n_ref), np.zeros(n_cand)
+    for (i, j), label in labels.items():
+        ref_cov[i] = max(ref_cov[i], RECALL_W[label])
+        cand_sup[j] = max(cand_sup[j], PRECISION_W[label])
+    ref_cov[list(set_covered_ref)] = 1.0
+    cand_sup[list(set_covered_cand)] = 1.0
+    return ref_cov, cand_sup
+
+
+def strict_pairs(labels: dict, n_ref: int, n_cand: int) -> list[tuple[int, int]]:
+    """One-to-one alignment with the Hungarian algorithm."""
+    score = np.zeros((n_ref, n_cand))
+    for (i, j), label in labels.items():
+        score[i, j] = (RECALL_W[label] + PRECISION_W[label]) / 2
+    rows, cols = linear_sum_assignment(score, maximize=True)
+    return [(int(i), int(j)) for i, j in zip(rows, cols) if score[i, j] > 0]
+
+
+def strict_scores(labels: dict, pairs, n_ref: int, n_cand: int):
+    """Unit scores using only the one-to-one pairs."""
+    ref_cov, cand_sup = np.zeros(n_ref), np.zeros(n_cand)
+    for i, j in pairs:
+        ref_cov[i] = RECALL_W[labels[(i, j)]]
+        cand_sup[j] = PRECISION_W[labels[(i, j)]]
+    return ref_cov, cand_sup
+
+
+def prf(ref_cov: np.ndarray, cand_sup: np.ndarray) -> tuple[float, float, float]:
+    """Precision, recall, F1 from per-unit scores."""
+    recall, precision = float(ref_cov.mean()), float(cand_sup.mean())
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    return precision, recall, f1
+
+
+def bootstrap_f1_ci(ref_cov, cand_sup, n_boot: int = 1000, seed: int = 0):
+    """95% confidence interval for F1, resampling units with replacement."""
+    rng = np.random.default_rng(seed)
+    scores = [
+        prf(rng.choice(ref_cov, ref_cov.size), rng.choice(cand_sup, cand_sup.size))[2]
+        for _ in range(n_boot)
+    ]
+    low, high = np.percentile(scores, [2.5, 97.5])
+    return float(low), float(high)
+
+
+def in_strata(unit_scores: np.ndarray, unit_strata: np.ndarray, keep=("C0", "C1")):
+    """Keep only units in the given strata (headline = C0 + C1)."""
+    return unit_scores[np.isin(unit_strata, keep)]
+
+
+if __name__ == "__main__":
+    # Toy example: 4 reference units (rows), 4 candidate units (columns).
+    labels = {
+        (0, 0): "EQUIVALENT",
+        (1, 1): "PARTIAL",
+        (2, 1): "REF_BROADER",   # reference unit 2 was split into candidate units 1 and 2
+        (2, 2): "REF_BROADER",
+        (3, 3): "CONTRADICTS",
+    }
+    # The split/merge pass confirmed that candidate units 1 + 2 together cover reference unit 2.
+    ref_cov, cand_sup = coverage_scores(labels, 4, 4, set_covered_ref=[2])
+    print("Coverage P/R/F1:", prf(ref_cov, cand_sup))
+
+    pairs = strict_pairs(labels, 4, 4)
+    print("Strict pairs:", pairs)
+    print("Strict P/R/F1:", prf(*strict_scores(labels, pairs, 4, 4)))
+
+    print("Contradictions:", sum(v == "CONTRADICTS" for v in labels.values()))
+    print("Coverage F1 95% CI:", bootstrap_f1_ci(ref_cov, cand_sup))
+
+    ref_strata = np.array(["C0", "C1", "C1", "C2"])
+    print("Headline recall (C0 + C1):", in_strata(ref_cov, ref_strata).mean())
+```
+
+Expected output of the toy example (CI values depend on the random seed):
+
+```text
+Coverage P/R/F1: (0.75, 0.625, 0.6818...)
+Strict pairs: [(0, 0), (1, 1), (2, 2)]
+Strict P/R/F1: (0.625, 0.5, 0.5555...)
+Contradictions: 1
+Headline recall (C0 + C1): 0.8333...
+```
+
+The gap between Coverage F1 (0.68) and Strict F1 (0.56) comes from the split of reference unit 2: the meaning is covered, but not one-to-one.
+
+---
+
+## Appendix C: Label sets
+
+| Purpose | Labels |
+|---|---|
+| Unit pair (Step 7) | `EQUIVALENT`, `CAND_BROADER`, `REF_BROADER`, `PARTIAL`, `CONTRADICTS`, `UNRELATED` |
+| Set cover (Step 7.5) | `COVERED`, `NOT_COVERED` |
+| Question match (Steps 3.3, 5) | `SAME_INTENT` (would lead to the same decision), `OVERLAP` (related; part of the decision, or a broader or narrower one), `DIFFERENT` |
+| Answer comparison (Step 5) | `SAME_DECISION`, `DIFFERENT_DECISION`, `NOT_COMPARABLE` |
+| Silent assumption, C4 (Step 5) | `ASSUMED_SAME`, `ASSUMED_DIFFERENT`, `NOT_ADDRESSED` |
+| Answer source (§3.3) | `REPLAYED`, `DERIVED`, `UNANSWERED` |
+| Dependency (Step 6) | List of `D-###` IDs with one line of evidence each, or `NONE` |
+| Adherence (§6.3) | `CONSISTENT`, `INCONSISTENT`, `UNCLEAR` |
+| Grounding (Step 8) | `SUPPORTED_BY_OKF`, `SUPPORTED_BY_DECISION`, `NOT_SUPPORTED`, `CONFLICTS_WITH_OKF` |
